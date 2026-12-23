@@ -1,0 +1,322 @@
+import std.math
+import std.thread
+import std.system
+import std.file
+
+size_text(value: I64) {
+    if value < 1000 {
+        return "{value} B"
+    }
+    unit = "B"
+    size = F64(value)
+    for symbol in ["KB" "MB" "GB" "TB" "PB" "EB"] {
+        size = size / 1000
+        unit = symbol.clone()
+        if size < 999.95 {
+            break
+        }
+    }
+    tenths = I64(round(size * 10))
+    if tenths < 100 {
+        return "{tenths / 10}.{tenths % 10} {unit}"
+    }
+    "{I64(round(size))} {unit}"
+}
+
+blank_row(index: I64, columns: I64) {
+    ui.TableRow { height: 34 size: 14 inset_left: 32 inset_right: 120 radius: 6 }
+}
+
+Clutter {
+    rings(id: I64, parent: I64, depth: I64, least: I64) {
+        if depth == 6 {
+            return
+        }
+        for index = 0..tree.items[id].children.count {
+            child = tree.items[id].children[index]
+            if tree.items[child].bytes <= least {
+                break
+            }
+            piece = chart.add_piece(parent, F32(tree.items[child].bytes))
+            keys[chart.pieces[piece].path.clone()] = child
+            if tree.items[child].kind == Kind.Hidden {
+                chart.pieces[piece].tint = Some(dim)
+            }
+            rings(child, piece, depth + 1, least)
+        }
+    }
+
+    show_center(id: I64) {
+        if id >= 0 and id < tree.items.count {
+            center.set_text(item_title(id))
+            amount.set_text(size_text(tree.items[id].bytes))
+        }
+    }
+
+    refresh {
+        ready = not tree.items.is_empty
+        empty.hidden = not root.is_empty
+        up.hidden = root.is_empty
+        rescan.hidden = root.is_empty
+        up.set_enabled(ready and folder > 0 and removals.is_empty)
+        rescan.set_enabled(removals.is_empty)
+        table.hidden = not ready
+        chart.hidden = root.is_empty
+        amount.hidden = chart.hidden
+        center.hidden = chart.hidden
+        bar.hidden = root.is_empty
+        basket.hidden = bar.hidden
+        clear.hidden = bar.hidden
+        delete.hidden = bar.hidden
+        clear.set_enabled(not held.is_empty and removals.is_empty)
+        delete.set_enabled(not held.is_empty and removals.is_empty)
+        meter.hidden = removals.is_empty
+        chart.pieces = []
+        keys = [:]
+        details = []
+        symbols = []
+        marks = []
+        show_basket()
+        if not ready {
+            return
+        }
+        title.set_text(crumbs)
+        show_center(folder)
+        total = tree.items[folder].bytes
+        chart.total = F32(total)
+        if folder == 0 and capacity > 0 {
+            chart.total = F32(capacity)
+        }
+        rings(folder, -1, 0, total / 720)
+        count = 0
+        for child in tree.items[folder].children {
+            if tree.items[child].bytes == 0 {
+                break
+            }
+            count++
+        }
+        table.set_source(count, 34, blank_row(a, b))
+        table.set_content_offset(0)
+        state = "Done"
+        if tree.stopped {
+            state = "Stopped"
+        }
+        line = "{state}     {file_count(tree.items[0].files)}     {size_text(tree.items[0].bytes)}"
+        if capacity > 0 {
+            line += "     {size_text(available)} free"
+        }
+        if progress.failures.load > 0 {
+            line += "     {progress.failures.load} unreadable"
+        }
+        status.set_text(line)
+    }
+
+    after_layout {
+        draw_disks()
+        for i = 0..details.count {
+            details[i].hidden = true
+            symbols[i].hidden = true
+            marks[i].hidden = true
+        }
+        if table.hidden {
+            return
+        }
+        for i = 0..table.visible.count {
+            row = table.indices[i]
+            if table.visible[i].hidden or row < 0 or row >= table.row_count {
+                continue
+            }
+            id = tree.items[folder].children[row]
+            table.visible[i].set_text(tree.items[id].name.clone())
+            table.visible[i].style.alignment = ui.TextAlignment.Left
+            table.visible[i].style.ellipsis = ui.Ellipsis.Tail
+            table.visible[i].set_theme_ink(ink)
+            if i == details.count {
+                symbols.append(ui.ImageView {})
+                marks.append(ui.ImageView {})
+                details.append(ui.Label { size: 13 style: ui.Typography { alignment: ui.TextAlignment.Right } })
+            }
+            details[i].set_text(size_text(tree.items[id].bytes))
+            details[i].set_theme_ink(dim)
+            y = table.visible[i].bounds.y
+            details[i].hidden = y < -12 or y + 22 > table.bounds.height
+            details[i].bounds = gm.rect(table.bounds.right - 118, table.bounds.y + y, 78, 34)
+            draw_symbols(i, id, table.bounds.y + y)
+        }
+    }
+}
+
+Clutter {
+    draw_symbols(i: I64, id: I64, y: F32) {
+        kind = tree.items[id].kind {
+            Folder 0
+            File 1
+            Hidden 2
+        }
+        mark = if tree.allowed(id, user) {
+            3
+        } else {
+            4
+        }
+        symbols[i].hidden = details[i].hidden
+        marks[i].hidden = details[i].hidden
+        symbols[i].set_icon(icons[kind].clone(), dim)
+        marks[i].set_icon(icons[mark].clone(), dim)
+        symbols[i].bounds = gm.rect(table.bounds.x + 6, y + 8, 18, 18)
+        marks[i].bounds = gm.rect(table.bounds.right - 28, y + 8, 18, 18)
+    }
+
+    draw_disks {
+        for i = 0..usage.count {
+            usage[i].hidden = true
+            drive_symbols[i].hidden = true
+            disk_info[i].hidden = true
+        }
+        if drives.hidden {
+            return
+        }
+        for i = 0..drives.visible.count {
+            id = drives.indices[i]
+            if drives.visible[i].hidden or id < 0 or id >= volumes.count {
+                continue
+            }
+            if i == usage.count {
+                usage.append(ui.ProgressView { fill: ui.Container {} })
+                drive_symbols.append(ui.ImageView {})
+                disk_info.append(ui.Label { size: 12 style: ui.Typography { alignment: ui.TextAlignment.Left } })
+            }
+            y = drives.bounds.y + drives.visible[i].bounds.y
+            drives.visible[i].style.alignment = ui.TextAlignment.Left
+            drives.visible[i].style.ellipsis = ui.Ellipsis.Tail
+            drives.visible[i].set_theme_ink(ink)
+            drives.visible[i].bounds.size.height = 34
+            if root == volumes[id].mount {
+                drives.visible[i].set_theme_fill(highlight)
+            } else {
+                drives.visible[i].set_color(gm.Color {})
+            }
+            if y < 36 or y + 60 > drives.bounds.bottom {
+                continue
+            }
+            usage[i].hidden = false
+            drive_symbols[i].hidden = false
+            disk_info[i].hidden = false
+            drive_symbols[i].set_icon(icons[5].clone(), ink)
+            drive_symbols[i].bounds = gm.rect(16, y + 8, 18, 18)
+            usage[i].bounds = gm.rect(24, y + 56, 212, 4)
+            usage[i].appearance.radius = 2
+            usage[i].set_theme_fill(disk_track)
+            usage[i].fill.set_theme_fill(accent)
+            usage[i].value = max(F32(0), 1 - F32(volumes[id].available) / F32(volumes[id].total))
+            usage[i].fill.bounds = gm.rect(0, 0, 212 * usage[i].value, 4)
+            disk_info[i].set_theme_ink(dim)
+            disk_info[i].set_text("{size_text(volumes[id].available)} free")
+            disk_info[i].bounds = gm.rect(24, y + 36, 212, 16)
+        }
+    }
+}
+
+Clutter {
+    item_title(id: I64) {
+        if id != 0 or root == "/" or capacity > 0 and not root.starts_with("/Volumes/") {
+            return tree.items[id].name.clone()
+        }
+        file_name(root)
+    }
+
+    crumbs {
+        parts: [Text] = []
+        cursor = folder
+        while cursor >= 0 {
+            parts.append(item_title(cursor))
+            cursor = tree.items[cursor].parent
+        }
+        parts.reversed.join(" / ")
+    }
+
+    show_basket {
+        pills = []
+        rule.hidden = bar.hidden
+        basket_icon.hidden = bar.hidden
+        basket_icon.set_icon(icons[9].clone(), dim)
+        basket.style.alignment = ui.TextAlignment.Left
+        basket.set_theme_ink(dim)
+        if not removals.is_empty {
+            clear.hidden = true
+            delete.hidden = true
+            basket.set_text("Checking selected items")
+            return
+        }
+        if held.is_empty {
+            basket.set_text("Drag rows here, or press + on a row, to collect what you want to delete")
+            if not notice.is_empty {
+                basket.set_text(notice.clone())
+                basket.set_theme_ink(ink)
+                if failed_removal {
+                    basket_icon.set_icon(icons[11].clone(), warning)
+                } else {
+                    basket_icon.set_icon(icons[10].clone(), success)
+                }
+            }
+            return
+        }
+        bytes = 0
+        for id in held {
+            bytes += tree.items[id].bytes
+            if pills.count < 24 {
+                label = ui.Label { size: 13 style: ui.Typography { alignment: ui.TextAlignment.Center } }
+                label.set_theme_ink(ink)
+                label.set_theme_fill(pill)
+                label.set_text(tree.items[id].name.clone())
+                label.appearance.radius = 14
+                pills.append(label)
+            }
+        }
+        count = if held.count == 1 {
+            "1 item"
+        } else {
+            "{held.count} items"
+        }
+        basket.style.alignment = ui.TextAlignment.Right
+        basket.set_text("{count}     {size_text(bytes)}")
+    }
+
+    layout_basket(sidebar: F32, top: F32, width: F32) {
+        rule.bounds = gm.rect(sidebar, top, width, 1)
+        basket_icon.bounds = gm.rect(sidebar + 16, top + 22, 20, 20)
+        left = sidebar + 44
+        room = max(F32(1), width - 284)
+        if not removals.is_empty {
+            room = max(F32(1), width - 60)
+        }
+        label = room
+        if not pills.is_empty {
+            label = min(F32(174), room)
+        }
+        basket.bounds = gm.rect(left + room - label, top + 12, label, 40)
+        x = left
+        for i = 0..pills.count {
+            w = pills[i].content_size.width + 24
+            pills[i].hidden = x + w > basket.bounds.x - 6
+            if not pills[i].hidden {
+                pills[i].bounds = gm.rect(x, top + 18, w, 28)
+                x += w + 6
+            }
+        }
+    }
+}
+
+file_count(n: I64) {
+    if n == 1 {
+        return "1 file"
+    }
+    text = "{n}"
+    parts: [Text] = []
+    end = text.size
+    while end > 3 {
+        parts.append(text.part(end - 3, end - 1).clone())
+        end = end - 3
+    }
+    parts.append(text.part(0, end - 1).clone())
+    "{parts.reversed.join(",")} files"
+}

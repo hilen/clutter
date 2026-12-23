@@ -1,0 +1,169 @@
+import std.file
+import std.system
+import std.math
+
+test map_navigation_and_collection {
+    scene = ui.new_test<Clutter>("clutter", 1200, 800, 1)?
+    scene.host.clock.enter_stepped()
+    scene.root.root = "/data"
+    tree = Scan {}
+    tree.items.append(Item { name: "/data" kind: Folder })
+    for name in ["Movies" "Pictures" "Projects" "Music" "Documents" "Downloads"] {
+        folder = tree.add(0, Item { name: name.clone() kind: Folder })
+        for i = 0..5 {
+            tree.add(folder, Item { name: "Item {i}" kind: File bytes: (i + 1) * (8 - folder / 6) * 100000000 files: 1 });
+        }
+        tree.finish(folder)
+    }
+    tree.finish(0)
+    scene.root.tree = tree
+    scene.root.capacity = 80000000000
+    scene.root.available = scene.root.capacity - scene.root.tree.items[0].bytes
+    scene.root.refresh()
+    scene.step_frames(3)?
+    expect(scene.root.table.row_count == 6)
+    expect(scene.root.chart.pieces.count == 36)
+    scene.capture?
+    point = scene.root.chart.piece_center("0")?
+    x = I64(round(scene.root.chart.bounds.x + point.x))
+    y = I64(round(scene.root.chart.bounds.y + point.y))
+    scene.inject_touches("{x} {y} b\n{x} {y} e")?
+    scene.step_frames(2)?
+    expect(scene.root.folder > 0)
+    scene.root.up_tapped()
+    frame = scene.root.table.bounds
+    x = I64(frame.right - 20)
+    y = I64(frame.y + 16)
+    scene.inject_touches("{x} {y} b\n{x} {y} e")?
+    scene.step_frames(2)?
+    expect(scene.root.held.count == 1 and scene.root.table.row_count == 5)
+    scene.root.delete_tapped()
+    scene.next_frame?
+    expect(scene.root.confirming)
+    scene.capture?
+    scene.root.dialog.dismiss()
+    scene.next_frame?
+    expect(scene.root.removals.is_empty)
+    scene.root.clear_tapped()
+    expect(scene.root.table.row_count == 6)
+    ui.set_theme_mode(scene.root, ui.ThemeMode.Dark)
+    scene.step_frames(2)?
+    scene.capture?
+}
+
+test narrow_disk_drawer_and_drag {
+    scene = ui.new_test<Clutter>("narrow", 530, 720, 1)?
+    scene.host.clock.enter_stepped()
+    scene.root.root = "/data"
+    scene.root.tree.items.append(Item { name: "/data" kind: Folder })
+    for name in ["Movies" "Pictures" "Music"] {
+        scene.root.tree.add(0, Item { name: name.clone() kind: File bytes: 1000000 files: 1 });
+    }
+    scene.root.tree.finish(0)
+    scene.root.refresh()
+    scene.step_frames(3)?
+    expect(scene.root.panel.hidden and not scene.root.pick.hidden)
+    expect(scene.root.chart.bounds.bottom < scene.root.table.bounds.y)
+    scene.capture?
+    scene.inject_touches("30 26 b\n30 26 e")?
+    scene.next_frame?
+    expect(not scene.root.panel.hidden)
+    scene.capture?
+    scene.inject_touches("480 48 b\n480 48 e")?
+    scene.next_frame?
+    expect(scene.root.panel.hidden)
+    y = I64(scene.root.table.bounds.y + 16)
+    scene.inject_mouse_touches("80 {y} b\n100 {y} m\n100 682 m\n100 682 e")?
+    scene.step_frames(2)?
+    expect(scene.root.held.count == 1)
+    scene.root.clear_tapped()
+    scene.next_frame?
+    expect(scene.send_click(80, F32(y), ui.MouseButton.Right)?)
+    expect(not scene.root.menu.hidden)
+}
+
+test confirmed_delete_rescans {
+    root = test_folder?
+    write_file("{root}/remove", "remove")?
+    write_file("{root}/keep", "keep")?
+    scene = ui.new_test<Clutter>("removal", 1100, 720, 1)?
+    scene.host.clock.enter_stepped()
+    scene.root.start(root.clone(), false)
+    for i = 0..200 {
+        scene.next_frame?
+        if not scene.root.wants_frames {
+            break
+        }
+    }
+    expect(scene.root.table.row_count == 2)
+    chosen = if scene.root.tree.items[1].name == "remove" {
+        1
+    } else {
+        2
+    }
+    scene.root.collect(chosen)
+    scene.root.delete_tapped()
+    scene.next_frame?
+    scene.root.dialog.alert.ok_button_tapped()
+    for i = 0..200 {
+        scene.next_frame?
+        if not scene.root.wants_frames and not scene.root.confirming {
+            break
+        }
+    }
+    expect(scene.root.held.is_empty and scene.root.tree.items[0].files == 1)
+    expect(not file_exists("{root}/remove") and file_exists("{root}/keep"))
+    remove_tree(root)?
+}
+
+test update_button_during_collection {
+    scene = ui.new_test<Clutter>("updates", 1200, 800, 1)?
+    scene.host.clock.enter_stepped()
+    scene.root.updates.phase = updater.Phase.Available
+    artifact = updater.Artifact { url: "" sig: "" sha256: "" size: 12 }
+    scene.root.updates.offer = Some(updater.Offer { version: "1.2.3" notes: "" artifact: artifact })
+    scene.next_frame?
+    expect(scene.root.upgrade.title.contains("1.2.3"))
+    expect(scene.root.upgrade.input_enabled)
+    scene.root.held = [1]
+    scene.next_frame?
+    expect(not scene.root.upgrade.input_enabled)
+    scene.root.upgrade_tapped()
+    expect(scene.root.updates.phase == updater.Phase.Available)
+    scene.root.held = []
+    scene.next_frame?
+    expect(scene.root.upgrade.input_enabled)
+}
+
+test automatic_update_check {
+    scene = ui.new_test<Clutter>("update_check", 1000, 720, 1)?
+    expect(not scene.root.updates.settings.version.is_empty)
+    expect(scene.root.updates.settings.version == build_info.version)
+    scene.root.updates.settings.url = "http://example.org/refused"
+    scene.root.automatic = true
+    scene.root.check_after = ui.monotonic + 10
+    scene.next_frame?
+    expect(scene.root.updates.phase == updater.Phase.Idle)
+    scene.root.check_after = 0
+    scene.next_frame?
+    scene.run_until_idle(5)?
+    expect(scene.root.updates.phase == updater.Phase.Failed)
+    expect(scene.root.upgrade.title == "Retry update")
+}
+
+test assets_and_selection {
+    scene = ui.new_test<Clutter>("asset-map", 1200, 800, 1)?
+    scene.root.start(resolve_path("assets")?, false)
+    scene.run_until_idle(10)?
+    scene.next_frame?
+    expect(scene.root.title.title == "assets")
+    expect(scene.root.chart.bounds.width > 500)
+    expect(scene.root.panel.bounds.width == 260)
+    scene.capture?
+    scene.root.collect(scene.root.tree.items[0].children[0])
+    scene.next_frame?
+    expect(scene.root.pills.count == 1 and not scene.root.pills[0].hidden)
+    expect(scene.root.pills[0].bounds.right < scene.root.basket.bounds.x)
+    scene.capture?
+    expect(file_count(1000005) == "1,000,005 files")
+}

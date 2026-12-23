@@ -1,0 +1,266 @@
+import std.math
+import std.thread
+import std.system
+import std.file
+
+Clutter: ui.View {
+    tree: Scan = Scan {}
+    folder: I64 = 0
+    held: [I64] = []
+    user: Text = ""
+    root: Text = ""
+    capacity: I64 = 0
+    available: I64 = 0
+    progress: Progress = Progress {}
+    scans: [Thread<Result<Scan>>] = []
+    active: Bool = false
+    preview: [I64] = []
+    removals: [Thread<Result>] = []
+    volumes: [VolumeInfo] = []
+    keys: [Text: I64] = [:]
+    focused: I64 = -1
+    total_files: I64 = 0
+    confirming: Bool = false
+    drawer: Bool = false
+    notice: Text = ""
+    ink: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    dim: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    title: ui.Label
+    status: ui.Label
+    up: ui.Button
+    rescan: ui.Button
+    chart: ui.RingChart
+    center: ui.Label
+    amount: ui.Label
+    empty: ui.Label
+    table: ui.TableView
+    details: [ui.Label] = []
+    symbols: [ui.ImageView] = []
+    marks: [ui.ImageView] = []
+    icons: [ui.Image] = []
+    bar: ui.Container
+    basket: ui.Label
+    basket_icon: ui.ImageView
+    pills: [ui.Label] = []
+    rule: ui.Container
+    disk_track: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    accent: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    pill: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    success: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    warning: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    failed_removal: Bool = false
+    clear: ui.Button
+    delete: ui.Button
+    meter: ui.ProgressView
+    pick: ui.Button
+    shade: ui.Button
+    panel: ui.Container
+    heading: ui.Label
+    updates: updater.Updater = updater.Updater { settings: updater.source("clutter", build_info.version, embed_text("assets/update-key.pub")) }
+    automatic: Bool = false
+    check_after: F64 = 0
+    upgrade: ui.Button
+    drives: ui.TableView
+    drive_symbols: [ui.ImageView] = []
+    usage: [ui.ProgressView] = []
+    disk_info: [ui.Label] = []
+    highlight: ui.ThemeColor = ui.ThemeColor { light: gm.Color {} dark: gm.Color {} }
+    menu: ui.ContextMenu
+    dialog: ui.ScrimView
+    drag: ui.DragSession
+}
+
+caption(label: ui.Label, size: F32, ink: ui.ThemeColor) {
+    label.size = size
+    label.style.ellipsis = ui.Ellipsis.Tail
+    label.set_theme_ink(ink)
+}
+
+control(button: ui.Button, title: Text, fill: ui.ThemeColor, ink: ui.ThemeColor) {
+    button.set_text(title)
+    button.size = 14
+    button.appearance.radius = 8
+    button.style.theme_ink = Some(ink)
+    button.set_theme_fill(fill)
+}
+
+Clutter {
+    apply_styles(styles: ui.Styles) -> Result {
+        ink = ui.theme_pair("#1C1C1E", "#F2F2F4")?
+        dim = ui.theme_pair("#6E6E73", "#9A9BA3")?
+        surface = ui.theme_pair("#FFFFFF", "#24252B")?
+        button = ui.theme_pair("#E6E6EC", "#2E2F37")?
+        danger = ui.theme_pair("#D93A3A", "#E5484D")?
+        warning = danger
+        success = ui.theme_pair("#1F9D55", "#3DD68C")?
+        disk_track = ui.theme_pair("#D9D9E0", "#33343D")?
+        accent = ui.theme_pair("#3A55D6", "#7C93FF")?
+        pill = button
+        rule.set_theme_fill(ui.theme_pair("#D9D9E0", "#30313A")?)
+        set_theme_fill(ui.theme_pair("#F4F4F6", "#1E1F24")?)
+        panel.set_theme_fill(ui.theme_pair("#EAEAEE", "#18191D")?)
+        bar.set_theme_fill(surface)
+        shade.set_color(gm.color(0, 0, 0).with_alpha(0.25))
+        control(up, "Up", button, ink)
+        control(upgrade, "Check for updates", button, ink)
+        automatic = env("CLUTTER_DESKTOP") == Some("1")
+        check_after = ui.monotonic + 3
+        control(rescan, "Rescan", button, ink)
+        control(clear, "Clear", button, ink)
+        control(pick, "Disks", button, ink)
+        control(delete, "Delete", danger, ui.theme_pair("#FFFFFF", "#FFFFFF")?)
+        highlight = ui.theme_pair("#D6DBF7", "#2F3550")?
+        up.icon = Some(ui.image(embed_bytes("assets/corner-left-up.svg"))?)
+        rescan.icon = Some(ui.image(embed_bytes("assets/refresh-cw.svg"))?)
+        delete.icon = Some(ui.image(embed_bytes("assets/trash.svg"))?)
+        clear.icon = Some(ui.image(embed_bytes("assets/x.svg"))?)
+        icons = [
+            ui.image(embed_bytes("assets/folder.svg"))?
+            ui.image(embed_bytes("assets/file.svg"))?
+            ui.image(embed_bytes("assets/eye-off.svg"))?
+            ui.image(embed_bytes("assets/plus.svg"))?
+            ui.image(embed_bytes("assets/lock.svg"))?
+            ui.image(embed_bytes("assets/hard-drive.svg"))?
+            ui.image(embed_bytes("assets/folder-open.svg"))?
+            ui.image(embed_bytes("assets/copy.svg"))?
+            ui.image(embed_bytes("assets/folder-search.svg"))?
+            ui.image(embed_bytes("assets/trash.svg"))?
+            ui.image(embed_bytes("assets/circle-check.svg"))?
+            ui.image(embed_bytes("assets/circle-exclamation-point.svg"))?
+        ]
+        meter.fill.set_theme_fill(danger)
+        caption(heading, 13, dim)
+        heading.set_text("Disks")
+        caption(title, 16, ink)
+        title.style.ellipsis = ui.Ellipsis.Head
+        caption(status, 13, dim)
+        caption(basket, 13, dim)
+        caption(center, 13, dim)
+        caption(amount, 22, ink)
+        caption(empty, 16, dim)
+        empty.set_text("Pick a disk to see what fills it")
+        empty.style.alignment = ui.TextAlignment.Center
+        center.style.alignment = ui.TextAlignment.Center
+        amount.style.alignment = ui.TextAlignment.Center
+        chart.rings = 6
+        chart.falloff = 0.82
+        chart.hues = true
+        chart.edge_width = 1.5
+        chart.center_color = ui.theme_pair("#FFFFFF", "#26272D")?
+        chart.center_border = ui.theme_pair("#C7C7CE", "#4A4B54")?
+        table.drag_enabled = true
+        drives.drag_enabled = true
+        user = resolve_path(home?)?
+        ui.set_system_dark(self, desktop_dark)
+        reload_disks()
+        refresh()
+        if env("CLUTTER_OPEN_FOLDER") != None {
+            resolve_path(env("CLUTTER_OPEN_FOLDER")!) {
+                Ok(path) { start(path, false) }
+                Err(reason) { error(reason) }
+            }
+        }
+        Ok
+    }
+
+    narrow = bounds.width < 900
+
+    arrange {
+        width = bounds.width
+        height = bounds.height
+        sidebar: F32 = if narrow {
+            0
+        } else {
+            260
+        }
+        content = width - sidebar
+        panel.hidden = narrow and not drawer
+        heading.hidden = panel.hidden
+        drives.hidden = panel.hidden
+        upgrade.hidden = panel.hidden
+        upgrade.bounds = gm.rect(12, height - 48, 236, 34)
+        pick.hidden = not narrow
+        shade.hidden = not narrow or not drawer
+        shade.bounds = gm.rect(0, 0, width, height)
+        panel.bounds = gm.rect(0, 0, 260, height)
+        heading.bounds = gm.rect(16, 12, 228, 28)
+        drives.bounds = gm.rect(8, 48, 244, max(F32(0), height - 108))
+        pick.bounds = gm.rect(12, 12, 64, 32)
+        start_x = if narrow {
+            F32(88)
+        } else {
+            sidebar + 16
+        }
+        title.bounds = gm.rect(start_x, 12, max(F32(0), width - start_x - 244), 32)
+        up.bounds = gm.rect(width - 236, 12, 100, 32)
+        rescan.bounds = gm.rect(width - 128, 12, 112, 32)
+        status.bounds = gm.rect(sidebar + 16, 47, max(F32(1), content - 32), 20)
+        bottom = height - 64
+        body = max(F32(1), bottom - 84)
+        list = min(F32(460), max(F32(260), content * 0.38))
+        area = content - list - 48
+        side = min(area, body)
+        if content < 620 {
+            side = max(F32(1), min(content - 32, body * 0.52))
+            chart.bounds = gm.rect(sidebar + (content - side) / 2, 76, side, side)
+            table.bounds = gm.rect(sidebar + 16, 84 + side, max(F32(1), content - 32), max(F32(1), body - side - 8))
+        } else {
+            chart.bounds = gm.rect(sidebar + 16 + (area - side) / 2, 76 + (body - side) / 2, side, side)
+            table.bounds = gm.rect(width - list - 16, 76, list, body)
+        }
+        cx = chart.bounds.center_x
+        cy = chart.bounds.center_y
+        center.bounds = gm.rect(cx - side * 0.13, cy - 24, side * 0.26, 18)
+        amount.bounds = gm.rect(cx - side * 0.13, cy - 4, side * 0.26, 30)
+        amount.size = min(F32(22), max(F32(10), side * 0.045))
+        empty.bounds = gm.rect(sidebar, height / 2 - 20, content, 40)
+        bar.bounds = gm.rect(sidebar, bottom, content, 64)
+        layout_basket(sidebar, bottom, content)
+        clear.bounds = gm.rect(width - 228, bottom + 14, 92, 36)
+        delete.bounds = gm.rect(width - 124, bottom + 14, 108, 36)
+        meter.bounds = gm.rect(sidebar, bottom, content, 3)
+    }
+
+    pick_tapped { drawer = true }
+
+    shade_tapped { drawer = false }
+
+    reload_disks {
+        disks {
+            Ok(found) {
+                volumes = found
+                rows: [ui.TableRow] = []
+                for volume in volumes {
+                    name = volume.mount.clone()
+                    if name.starts_with("/Volumes/") {
+                        name = file_name(name)
+                    }
+                    rows.append(ui.TableRow { title: name height: 64 size: 14 inset_left: 32 inset_right: 8 radius: 6 })
+                }
+                drives.reload(rows)
+            }
+            Err(reason) { error(reason) }
+        }
+    }
+
+    drives_tapped {
+        row = drives.index_at(interaction.pointer_position)
+        if row >= 0 and row < volumes.count and removals.is_empty {
+            drawer = false
+            start(volumes[row].mount.clone(), true)
+        }
+    }
+}
+
+desktop_dark {
+    if platform == "macos" {
+        capture("defaults", ["read" "-g" "AppleInterfaceStyle"]) {
+            Ok(output) { return output.code == 0 and output.output.contains("Dark") }
+            Err(_) { return false }
+        }
+    }
+    capture("gsettings", ["get" "org.gnome.desktop.interface" "color-scheme"]) {
+        Ok(output) output.output.contains("prefer-dark")
+        Err(_) false
+    }
+}

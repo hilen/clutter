@@ -1,0 +1,173 @@
+import std.text
+import std.file
+import std.system
+import std.thread
+
+inside(path: Text, folder: Text) {
+    path == folder or path.starts_with(folder + "/")
+}
+
+protected(path: Text, root: Text, user: Text) {
+    if path == "/" or path == root or inside(user, path) or not path.starts_with("/") {
+        return true
+    }
+    if platform == "macos" {
+        if path == "/Volumes" or parent_folder(path) == "/Volumes" {
+            return true
+        }
+        for base in ["/System" "/usr" "/bin" "/sbin" "/private" "/dev" "/cores" "/Library/Apple"] {
+            if inside(path.lowercase, base.lowercase) {
+                return true
+            }
+        }
+    } else {
+        for base in ["/bin" "/boot" "/dev" "/etc" "/lib" "/lib32" "/lib64" "/nix" "/proc" "/run" "/sbin" "/sys" "/usr" "/var/lib"] {
+            if inside(path, base) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+Scan {
+    path(id: I64) {
+        cursor = id
+        parts: [Text] = []
+        while cursor > 0 {
+            parts.append(items[cursor].name.clone())
+            cursor = items[cursor].parent
+        }
+        join_path(items[0].name, parts.reversed.join("/"))
+    }
+
+    allowed(id: I64, user: Text) {
+        id > 0 and id < items.count and items[id].kind != Kind.Hidden and not protected(path(id), items[0].name, user)
+    }
+
+    refresh_parents(id: I64) {
+        cursor = items[id].parent
+        while cursor >= 0 {
+            finish(cursor)
+            cursor = items[cursor].parent
+        }
+    }
+
+    restore(id: I64) {
+        if items[id].collected {
+            items[id].collected = false
+            parent = items[id].parent
+            items[parent].children.append(id)
+            refresh_parents(id)
+        }
+    }
+
+    collect(id: I64, held: [I64], user: Text) -> [I64] {
+        if not allowed(id, user) {
+            return held
+        }
+        cursor = id
+        while cursor > 0 {
+            if items[cursor].collected {
+                return held
+            }
+            cursor = items[cursor].parent
+        }
+        next: [I64] = []
+        for other in held {
+            if inside(path(other), path(id)) {
+                restore(other)
+            } else {
+                next.append(other)
+            }
+        }
+        items[id].collected = true
+        refresh_parents(id)
+        next.append(id)
+        next
+    }
+}
+
+Removal {
+    path: Text
+    identity: U128
+    modified_ns: I64
+    child_count: I64
+    folder: Bool
+}
+
+Scan {
+    removal_plan(held: [I64]) {
+        entries: [Removal] = []
+        pending = held.clone()
+        while not pending.is_empty {
+            id = pending.pop!
+            entries.append(Removal { path: path(id) identity: items[id].identity modified_ns: items[id].modified_ns child_count: items[id].children.count folder: items[id].kind == Kind.Folder })
+            for child in items[id].children {
+                pending.append(child)
+            }
+        }
+        entries
+    }
+}
+
+Removal {
+    check(root: Text, user: Text) -> Result<EntryInfo> {
+        if protected(path, root, user) or not inside(path, root) and root != "/" {
+            return Err("Protected path: {path}")
+        }
+        parent = parent_folder(path)
+        if resolve_path(parent)? != parent {
+            return Err("Folder changed: {parent}")
+        }
+        info = entry_info(path)?
+        if identity != (U128(info.device) shl 64) + U128(info.inode) or folder != info.is_folder or not folder and modified_ns != info.modified_ns {
+            return Err("Item changed: {path}")
+        }
+        Ok(info)
+    }
+
+    preflight(root: Text, user: Text, mounts: [Text]) -> Result {
+        info = check(root, user)?
+        if not info.is_folder {
+            return Ok
+        }
+        for mount in mounts {
+            if inside(mount, path) {
+                return Err("Contains a mounted volume: {mount}")
+            }
+        }
+        stream = open_folder(path)?
+        count = 0
+        while stream.next? != None {
+            count++
+        }
+        if count != child_count or modified_ns != info.modified_ns {
+            return Err("Folder changed or scan incomplete: {path}")
+        }
+        Ok
+    }
+}
+
+remove_selection(entries: [Removal], root: Text, progress: Progress) -> Result {
+    user = resolve_path(home?)?
+    mounts: [Text] = []
+    for volume in mounted_volumes? {
+        mounts.append(volume.mount.clone())
+    }
+    for entry in entries {
+        entry.preflight(root, user, mounts)?
+    }
+    progress.checking.store(false)
+    index = entries.count
+    while index > 0 {
+        index = index - 1
+        entry = entries[index].clone()
+        info = entry.check(root, user)?
+        remove_checked(entry.path, info)?
+        if not entry.folder {
+            progress.files.add(1);
+        }
+    }
+    Ok
+}

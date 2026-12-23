@@ -1,0 +1,151 @@
+import std.time
+import std.thread
+import std.system
+import std.file
+
+test collect_parent_and_restore {
+    root = temp_path(true)?
+    make_folder("{root}/sub")?
+    write_file("{root}/sub/file", "test")?
+    tree = scan(root, Plan {}, Progress {})?
+    total = tree.items[0].bytes
+    held = tree.collect(2, [], home?)
+    expect(tree.items[0].bytes == 0)
+    held = tree.collect(1, held, home?)
+    expect(held.count == 1 and held[0] == 1)
+    expect(tree.items[1].bytes == total and tree.items[0].children.is_empty)
+    tree.restore(1)
+    expect(tree.items[0].bytes == total and tree.items[0].files == 1)
+    remove_tree(root)?
+}
+
+test protected_paths {
+    expect(protected("/", "/data", "/home/user"))
+    expect(protected("/usr/bin", "/", "/home/user"))
+    expect(protected("/home", "/", "/home/user"))
+    expect(protected("/home/user", "/", "/home/user"))
+    expect(protected("/data", "/data", "/home/user"))
+    expect(not protected("/usrdata", "/", "/home/user"))
+}
+
+test remove_only_selected_entries {
+    root = test_folder?
+    make_folder("{root}/old")?
+    write_file("{root}/keep", "keep")?
+    write_file("{root}/old/data", "data")?
+    make_symlink("../keep", "{root}/old/link")?
+    tree = scan(root, Plan {}, Progress {})?
+    for id in tree.items[0].children {
+        if tree.items[id].name == "old" {
+            progress = Progress {}
+            remove_selection(tree.removal_plan([id]), root, progress)?
+            expect(progress.files.load == 2)
+        }
+    }
+    expect(not folder_exists("{root}/old"))
+    expect(read_file("{root}/keep")? == "keep")
+    remove_tree(root)?
+}
+
+test changed_entry_refuses_whole_selection {
+    root = test_folder?
+    write_file("{root}/one", "one")?
+    write_file("{root}/two", "two")?
+    tree = scan(root, Plan {}, Progress {})?
+    rename("{root}/two", "{root}/original")?
+    write_file("{root}/two", "other")?
+    remove_selection(tree.removal_plan([1 2]), root, Progress {}) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("changed")) }
+    }
+    expect(read_file("{root}/one")? == "one")
+    expect(read_file("{root}/two")? == "other")
+    remove_tree(root)?
+}
+
+test_folder -> Result<Text> {
+    previous = env("TMPDIR")
+    set_env("TMPDIR", current_folder?)?
+    made = temp_path(true)
+    previous {
+        Some(value) { set_env("TMPDIR", value)? }
+        None { unset_env("TMPDIR")? }
+    }
+    resolve_path(made?)
+}
+
+test changed_contents_refuse_deletion {
+    root = test_folder?
+    path = "{root}/work"
+    write_file(path, "old")?
+    tree = scan(root, Plan {}, Progress {})?
+    sleep(0.02).join
+    write_file(path, "new")?
+    remove_selection(tree.removal_plan([1]), root, Progress {}) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("changed")) }
+    }
+    expect(read_file(path)? == "new")
+    remove_tree(root)?
+}
+
+test refuse_nested_mount_and_unscanned_entry {
+    root = test_folder?
+    make_folder("{root}/old")?
+    write_file("{root}/old/keep", "keep")?
+    tree = scan(root, Plan {}, Progress {})?
+    entries = tree.removal_plan([1])
+    entries[0].preflight(root, home?, ["{root}/old/mount"]) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("mounted")) }
+    }
+    write_file("{root}/old/new", "new")?
+    remove_selection(entries, root, Progress {}) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("changed")) }
+    }
+    expect(read_file("{root}/old/keep")? == "keep")
+    remove_tree(root)?
+}
+
+test delete_one_hard_link {
+    root = test_folder?
+    write_file("{root}/one", "contents")?
+    expect(capture("ln", ["{root}/one" "{root}/two"])?.code == 0)
+    tree = scan(root, Plan {}, Progress {})?
+    id = tree.items[0].children[0]
+    kept = tree.path(tree.items[0].children[1])
+    remove_selection(tree.removal_plan([id]), root, Progress {})?
+    expect(read_file(kept)? == "contents")
+    expect(not file_exists(tree.path(id)))
+    remove_tree(root)?
+}
+
+test refuse_symlink_parent {
+    root = test_folder?
+    make_folder("{root}/real")?
+    write_file("{root}/real/file", "keep")?
+    info = entry_info("{root}/real/file")?
+    make_symlink("real", "{root}/alias")?
+    remove_checked("{root}/alias/file", info) {
+        Ok { expect(false) }
+        Err(reason) { expect(not reason.is_empty) }
+    }
+    expect(read_file("{root}/real/file")? == "keep")
+    remove_tree(root)?
+}
+
+test permission_failure_preserves_file {
+    root = test_folder?
+    make_folder("{root}/restricted")?
+    write_file("{root}/restricted/file", "keep")?
+    tree = scan(root, Plan {}, Progress {})?
+    set_permissions("{root}/restricted", 365)?
+    result = remove_selection(tree.removal_plan([2]), root, Progress {})
+    set_permissions("{root}/restricted", 493)?
+    result {
+        Ok { expect(user_id == 0) }
+        Err(reason) { expect(read_file("{root}/restricted/file")? == "keep") }
+    }
+    remove_tree(root)?
+}

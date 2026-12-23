@@ -1,0 +1,89 @@
+import std.file
+import std.thread
+
+Branch {
+    remaining: I64 = 0
+    bytes: I64 = 0
+}
+
+Found {
+    name: Text
+    info: EntryInfo
+}
+
+Batch {
+    folder: Pending
+    entries: [Found]
+    done: Bool
+    permit: Permit? = None
+}
+
+Queue {
+    requests: Channel<Pending> = Channel.new
+    pages: Channel<Batch> = Channel.new
+    progress: Progress
+    space: Semaphore
+}
+
+Queue {
+    send(folder: Pending, entries: [Found], done: Bool) {
+        space.acquire.join {
+            Ok(slot) { pages.send(Batch { folder: folder entries: entries done: done permit: Some(slot) }); }
+            Err(reason) {
+                progress.failed(reason)
+                progress.stop.store(true)
+                if done {
+                    pages.send(Batch { folder: folder entries: [] done: true });
+                }
+            }
+        }
+    }
+
+    read(folder: Pending) {
+        entries: [Found] = []
+        if not progress.stop.load {
+            open_folder(folder.path) {
+                Err(reason) { progress.failed(reason) }
+                Ok(stream) {
+                    while not progress.stop.load {
+                        stream.next {
+                            Err(reason) {
+                                progress.failed("{folder.path}: {reason}")
+                                break
+                            }
+                            Ok(next) {
+                                if next == None {
+                                    break
+                                }
+                                name = next!
+                                entry_info(join_path(folder.path, name)) {
+                                    Err(reason) { progress.failed(reason) }
+                                    Ok(info) { entries.append(Found { name: name info: info }) }
+                                }
+                                if entries.count == 256 {
+                                    send(folder.clone(), entries, false)
+                                    entries = []
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        send(folder, entries, true)
+    }
+}
+
+read_folders(queue: Queue) {
+    count = 0
+    while true {
+        queue.requests.receive.join {
+            Some(folder) {
+                queue.read(folder)
+                count++
+            }
+            None { break }
+        }
+    }
+    count
+}

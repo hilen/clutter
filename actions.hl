@@ -1,0 +1,203 @@
+import std.file
+import std.thread
+import std.system
+import std.process
+
+Clutter {
+    open(id: I64) {
+        if id >= 0 and id < tree.items.count and tree.items[id].kind == Kind.Folder and removals.is_empty {
+            folder = id
+            refresh()
+        }
+    }
+
+    up_tapped {
+        if folder > 0 {
+            open(tree.items[folder].parent)
+        }
+    }
+
+    collect(id: I64) {
+        if removals.is_empty and updates.phase != updater.Phase.Installing and tree.allowed(id, user) {
+            notice = ""
+            held = tree.collect(id, held.clone(), user)
+            refresh()
+        }
+    }
+
+    clear_tapped {
+        if removals.is_empty {
+            for id in held {
+                tree.restore(id)
+            }
+            held = []
+            refresh()
+        }
+    }
+
+    delete_tapped {
+        if held.is_empty or not removals.is_empty or updates.phase == updater.Phase.Installing {
+            return
+        }
+        names: [Text] = []
+        total_files = 0
+        for id in held {
+            names.append(tree.path(id))
+            total_files += tree.items[id].files
+        }
+        dialog.ask("Delete permanently? This skips the Trash and cannot be undone.\n\n" + names.join("\n"), "Cancel", "Delete for good", true) {
+            Ok { confirming = true }
+            Err(reason) { error(reason) }
+        }
+    }
+
+    handle_input {
+        if confirming {
+            dialog.alert.answer {
+                Some(yes) {
+                    confirming = false
+                    dialog.alert.answer = None
+                    if yes and not held.is_empty and removals.is_empty {
+                        progress = Progress {}
+                        shared = progress.clone()
+                        base = root.clone()
+                        entries = tree.removal_plan(held)
+                        removals.append(Thread.spawn(entries, remove_selection(a, base, shared)))
+                        refresh()
+                    }
+                }
+                None {}
+            }
+            return
+        }
+        chart.taps.try_receive {
+            Some(key) {
+                if key == "center" {
+                    up_tapped()
+                } else {
+                    open(keys.get(key).value_or(-1))
+                }
+            }
+            None {}
+        }
+        chart.changes.try_receive {
+            Some(key) { show_center(keys.get(key).value_or(folder)) }
+            None {}
+        }
+        menu.picked.try_receive {
+            Some(action) {
+                if focused > 0 and focused < tree.items.count {
+                    if action == "open" {
+                        open(focused)
+                    } else if action == "collect" {
+                        collect(focused)
+                    } else {
+                        desktop_action(action, tree.path(focused)) {
+                            Err(reason) { error(reason) }
+                            Ok {}
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    row_id(point: gm.Point) {
+        index = table.index_at(point)
+        if table.hidden or index < 0 or index >= table.row_count {
+            return -1
+        }
+        tree.items[folder].children[index]
+    }
+
+    table_tapped {
+        point = interaction.pointer_position
+        id = row_id(point)
+        if point.x > table.bounds.width - 44 {
+            collect(id)
+        } else {
+            open(id)
+        }
+    }
+
+    context(id: I64, at: gm.Point) {
+        if id < 1 or tree.items[id].kind == Kind.Hidden or not removals.is_empty {
+            return
+        }
+        focused = id
+        entries: [ui.MenuItem] = []
+        if tree.items[id].kind == Kind.Folder {
+            entries.append(ui.MenuItem { title: "Open" action: "open" icon: Some(icons[6].clone()) })
+        }
+        entries.append(ui.MenuItem { title: "Collect for removal" action: "collect" icon: Some(icons[3].clone()) enabled: tree.allowed(id, user) })
+        entries.append(ui.MenuItem { title: "Copy path" action: "copy" icon: Some(icons[7].clone()) })
+        entries.append(ui.MenuItem { title: "Show in file manager" action: "show" icon: Some(icons[8].clone()) })
+        menu.show(entries, at)
+    }
+
+    table_secondary {
+        p = interaction.pointer_position
+        context(row_id(p), gm.Point { x: table.bounds.x + p.x y: table.bounds.y + p.y })
+    }
+
+    chart_secondary {
+        p = interaction.pointer_position
+        context(keys.get(chart.hit(p)).value_or(-1), gm.Point { x: chart.bounds.x + p.x y: chart.bounds.y + p.y })
+    }
+
+    drag_source(point: gm.Point) -> ui.DragItem? {
+        id = -1
+        if table.bounds.contains(point.x, point.y) {
+            id = row_id(gm.Point { x: point.x - table.bounds.x y: point.y - table.bounds.y })
+        } else if chart.bounds.contains(point.x, point.y) {
+            hit = chart.hit(gm.Point { x: point.x - chart.bounds.x y: point.y - chart.bounds.y })
+            id = keys.get(hit).value_or(-1)
+        }
+        if not tree.allowed(id, user) or not removals.is_empty {
+            return None
+        }
+        tile = ui.Label { size: 14 style: ui.Typography { alignment: ui.TextAlignment.Center } }
+        tile.set_text(tree.items[id].name.clone())
+        tile.set_color(gm.color(1, 1, 1))
+        tile.appearance.radius = 8
+        tile.bounds = gm.rect(point.x - 80, point.y - 16, 160, 32)
+        Some(ui.DragItem { data: ui.DragPayload.Number(id) picture: tile })
+    }
+
+    drop_zones = [ui.DropZone { frame: bar.bounds }]
+
+    drop_result(data: ui.DragPayload, zone: I64, point: gm.Point) {
+        if zone >= 0 {
+            data {
+                Number(id) { collect(id) }
+                String(_) {}
+            }
+        }
+    }
+}
+
+desktop_action(action: Text, path: Text) -> Result {
+    if action == "copy" {
+        command = if platform == "macos" {
+            "pbcopy"
+        } else {
+            "wl-copy"
+        }
+        child = start_process(command, [])?
+        child.write(path.bytes).join?
+        child.close_input()
+        if child.wait.join? != 0 {
+            return Err("Cannot copy path")
+        }
+    } else if platform == "macos" {
+        if capture("open", ["-R" path])?.code != 0 {
+            return Err("Cannot reveal file")
+        }
+    } else {
+        if capture("xdg-open", [parent_folder(path)])?.code != 0 {
+            return Err("Cannot open folder")
+        }
+    }
+    Ok
+}

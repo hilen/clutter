@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clutter
+Comment=Explore disk usage
+Exec=clutter %f
+Icon=clutter
+Terminal=false
+Categories=Utility;Filesystem;

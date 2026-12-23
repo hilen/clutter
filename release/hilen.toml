@@ -1,0 +1,6 @@
+[package]
+name = "release"
+
+[dependencies]
+crypto = "1.1.1"
+updater = { path = "../../../libs/updater" }

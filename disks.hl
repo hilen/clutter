@@ -1,0 +1,48 @@
+import std.math
+import std.system
+import std.file
+
+shown(path: Text, format: Text) {
+    if ["tmpfs" "devtmpfs" "ramfs" "overlay" "squashfs" "efivarfs" "proc" "sysfs" "cgroup2" "devfs" "autofs"].contains(format) {
+        return false
+    }
+    for system in ["/System/Volumes" "/private" "/boot" "/snap" "/run" "/proc" "/sys" "/dev"] {
+        if path == system or path.starts_with(system + "/") {
+            return false
+        }
+    }
+    true
+}
+
+disks -> Result<[VolumeInfo]> {
+    found: [VolumeInfo] = []
+    mounts = Set<Text>()
+    for volume in mounted_volumes? {
+        if volume.total > 0 and shown(volume.mount, volume.file_system) and mounts.insert(volume.mount.clone()) {
+            found.append(volume.clone())
+        }
+    }
+    Ok(found.sorted_by(a.mount < b.mount))
+}
+
+scan_plan(root: Text, disk: Bool) -> Result<Plan> {
+    plan = Plan {}
+    if disk {
+        matched = false
+        for volume in disks? {
+            if volume.mount == root {
+                plan.used = max(0, volume.total - volume.available)
+                matched = true
+                break
+            }
+        }
+        if not matched {
+            return Err("{root} is not a listed disk")
+        }
+    }
+    if platform == "macos" and root == "/" and folder_exists("/System/Volumes/Data") {
+        plan.skip.insert("/System/Volumes")
+        plan.devices.insert(entry_info("/System/Volumes/Data")?.device);
+    }
+    Ok(plan)
+}

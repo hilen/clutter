@@ -1,0 +1,96 @@
+import std.file
+import std.system
+import std.json
+import std.text
+
+signed_file(path: Text, seed: [U8], public: Text) -> Result<updater.Artifact> {
+    if public.trim != crypto.hex(crypto.ed25519_public(seed)?) {
+        return Err("The release key does not match the key embedded in Clutter")
+    }
+    data = read_bytes(path)?
+    entry = updater.Artifact {
+        url: "https://get.vladas.xyz/clutter/{file_name(path)}"
+        size: data.count
+        sha256: crypto.hex(crypto.sha256(data)?)
+        sig: crypto.hex(crypto.ed25519_sign(seed, data)?)
+    }
+    updater.verify(data, entry, public)?
+    Ok(entry)
+}
+
+release_manifest(folder: Text, version: Text, seed: [U8], public: Text) -> Result<updater.Manifest> {
+    if not updater.newer(version, "0.1.1")? {
+        return Err("Expected a Clutter version newer than 0.1.1")
+    }
+    files: [Text: updater.Artifact] = [:]
+    for key in ["macos-aarch64" "linux-aarch64" "linux-x86_64"] {
+        base = "{folder}/clutter-{version}-{key}"
+        files[key.clone()] = signed_file(base, seed, public)?
+        if key.starts_with("linux-") {
+            packaged = base.replace("x86_64", "x64") + ".AppImage"
+            files["{key}-appimage"] = signed_file(packaged, seed, public)?
+        }
+    }
+    Ok(updater.Manifest { version: version platforms: files })
+}
+
+main {
+    if args.count != 2 and args.count != 3 {
+        eprint("Expected the release folder and version")
+        exit(1)
+    }
+    site = downloads(args[0], args[1])?
+    if args.count == 3 {
+        if args[2] != "verify" {
+            eprint("Unknown release mode")
+            exit(1)
+        }
+        seed = crypto.secure_bytes(32)?
+        public_key = crypto.hex(crypto.ed25519_public(seed)?)
+        sample = release_manifest(args[0], args[1], seed, public_key)?
+        print("Verified {sample.platforms.count} updates and 5 installers for {site.version}")
+        return
+    }
+    key = env("CLUTTER_UPDATE_KEY").value_or("").trim
+    if key.size != 64 {
+        eprint("Missing or invalid Clutter signing key")
+        exit(1)
+    }
+    public = read_file("assets/update-key.pub")?
+    manifest = release_manifest(args[0], args[1], crypto.unhex(key)?, public)?
+    listing = "{args[0]}/manifest.json"
+    write_file(listing + ".part", pretty_json(site) + "\n")?
+    rename(listing + ".part", listing)?
+    path = "{args[0]}/updater.json"
+    write_file(path + ".part", pretty_json(manifest) + "\n")?
+    rename(path + ".part", path)?
+}
+
+test release_round_trip {
+    seed = crypto.secure_bytes(32)?
+    public = crypto.hex(crypto.ed25519_public(seed)?)
+    folder = temp_path(true)?
+    for suffix in ["macos-aarch64" "linux-aarch64" "linux-x86_64" "linux-aarch64.AppImage" "linux-x64.AppImage"] {
+        write_file("{folder}/clutter-0.1.2-{suffix}", "test {suffix}")?
+    }
+    for suffix in ["mac-aarch64.dmg" "linux-aarch64.deb" "linux-x64.deb"] {
+        write_file("{folder}/clutter-0.1.2-{suffix}", "test {suffix}")?
+    }
+    site: Downloads = from_json(pretty_json(downloads(folder, "0.1.2")?))?
+    expect(site.linux["arm64"].deb.ends_with("linux-aarch64.deb"))
+    expect(site.linux["x64"].appimage.ends_with("linux-x64.AppImage"))
+    expect(site.win.is_empty)
+    signed = release_manifest(folder, "0.1.2", seed, public)?
+    manifest: updater.Manifest = from_json(pretty_json(signed))?
+    expect(manifest.platforms.count == 5)
+    for name in manifest.platforms.keys {
+        item = manifest.platforms[name].clone()
+        bytes = read_bytes(join_path(folder, file_name(item.url)))?
+        updater.verify(bytes, item, public)?
+    }
+    release_manifest(folder, "0.1.2", crypto.secure_bytes(32)?, public) {
+        Ok(_) { expect(false) }
+        Err(reason) { expect(reason.contains("key")) }
+    }
+    remove_tree(folder)?
+}

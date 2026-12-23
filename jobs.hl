@@ -1,0 +1,168 @@
+import std.thread
+import std.file
+import std.system
+import std.math
+
+Clutter {
+    error(reason: Text) {
+        eprint(reason)
+        dialog.present(reason, false) {
+            Err(problem) { status.set_text(problem) }
+            Ok {}
+        }
+    }
+
+    start(path: Text, disk: Bool) {
+        if not removals.is_empty or updates.phase == updater.Phase.Installing {
+            return
+        }
+        scan_plan(path, disk) {
+            Err(reason) { error(reason) }
+            Ok(plan) {
+                progress.stop.store(true)
+                progress = Progress {}
+                root = path.clone()
+                capacity = 0
+                available = 0
+                if disk {
+                    for volume in volumes {
+                        if volume.mount == path {
+                            capacity = volume.total
+                            available = volume.available
+                        }
+                    }
+                }
+                shared = progress.clone()
+                active = true
+                preview = []
+                chart.total = F32(capacity)
+                focused = -1
+                scans.append(Thread.spawn(path, scan(a, plan, shared)))
+                title.set_text(root.clone())
+                status.set_text("Scanning")
+                rescan.set_text("Stop")
+                center.set_text(file_name(root))
+                amount.set_text("0 B")
+                tree = Scan {}
+                folder = 0
+                held = []
+                notice = ""
+                refresh()
+            }
+        }
+    }
+
+    rescan_tapped {
+        if active {
+            progress.stop.store(true)
+            status.set_text("Stopping")
+        } else {
+            start(root.clone(), capacity > 0)
+        }
+    }
+
+    wants_frames = automatic or updates.busy or not scans.is_empty or not removals.is_empty
+
+    update {
+        poll_updates()
+        i = scans.count
+        while i > 0 {
+            i = i - 1
+            if scans[i].finished {
+                if i == scans.count - 1 and active {
+                    active = false
+                    rescan.set_text("Rescan")
+                    scans[i].join {
+                        Ok(found) {
+                            tree = found
+                            refresh()
+                        }
+                        Err(reason) {
+                            status.set_text("Scan failed")
+                            error(reason)
+                        }
+                    }
+                }
+                scans.remove(i)
+            }
+        }
+        if active {
+            growing_map()
+            state = if progress.stop.load {
+                "Stopping"
+            } else {
+                "Scanning"
+            }
+            status.set_text("{state}     {file_count(progress.files.load)}     {progress.failures.load} unreadable")
+            amount.set_text(size_text(progress.bytes.load))
+        }
+        if not removals.is_empty {
+            if removals[0].finished {
+                result = removals[0].join
+                removals = []
+                deleted = progress.files.load
+                before = available
+                was_disk = capacity > 0
+                reload_disks()
+                start(root.clone(), was_disk)
+                notice = file_count(deleted) + " deleted"
+                if was_disk and capacity > 0 and available > before {
+                    notice += "     {size_text(available - before)} free again"
+                }
+                failed_removal = false
+                result {
+                    Err(reason) {
+                        failed_removal = true
+                        notice = "Deletion stopped. " + notice
+                        error(reason)
+                    }
+                    Ok {}
+                }
+            } else {
+                if progress.checking.load {
+                    basket.set_text("Checking selected items")
+                } else {
+                    basket.set_text("Deleting   {progress.files.load} of {total_files} files")
+                }
+                meter.value = min(F32(1), F32(progress.files.load) / F32(max(1, total_files)))
+            }
+        }
+        handle_input()
+    }
+}
+
+Clutter {
+    growing_map {
+        changed = false
+        while true {
+            progress.completed.try_receive {
+                Some(bytes) {
+                    if bytes > 0 {
+                        preview.append(bytes)
+                        changed = true
+                    }
+                }
+                None { break }
+            }
+        }
+        if changed {
+            chart.pieces = []
+            chart.total = F32(max(capacity, progress.bytes.load))
+            for bytes in preview.sorted.reversed {
+                if bytes <= progress.bytes.load / 720 {
+                    break
+                }
+                chart.add_piece(-1, F32(bytes));
+            }
+        }
+    }
+
+    file_dropped(path: Text) {
+        if folder_exists(path) and not confirming {
+            resolve_path(path) {
+                Ok(folder_path) { start(folder_path, false) }
+                Err(reason) { error(reason) }
+            }
+        }
+    }
+}

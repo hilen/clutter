@@ -1,0 +1,66 @@
+import std.system
+import std.thread
+
+Clutter {
+    upgrade_tapped {
+        automatic = false
+        if updates.phase == updater.Phase.Installed {
+            restart_updated()
+            return
+        }
+        if updates.phase == updater.Phase.Available {
+            if not active and removals.is_empty and not confirming and held.is_empty {
+                updates.begin_install()
+            }
+        } else {
+            updates.begin_check()
+        }
+    }
+
+    poll_updates {
+        if automatic and ui.monotonic >= check_after {
+            automatic = false
+            updates.begin_check()
+        }
+        previous = updates.phase
+        updates.poll()
+        blocked = active or not removals.is_empty or confirming or not held.is_empty
+        upgrade.set_enabled(not updates.busy and not blocked)
+        updates.phase {
+            Idle {
+                if previous == updater.Phase.Checking {
+                    upgrade.set_text("Up to date")
+                }
+            }
+            Checking { upgrade.set_text("Checking...") }
+            Available { upgrade.set_text("Install {updates.offer!.version} and restart") }
+            Installing { upgrade.set_text("Downloading {updates.percent}%") }
+            Installed {
+                if previous == updater.Phase.Installing {
+                    restart_updated()
+                }
+            }
+            Failed {
+                if previous != updater.Phase.Failed {
+                    eprint(updates.failure)
+                    upgrade.set_text("Retry update")
+                    if previous == updater.Phase.Installing {
+                        error(updates.failure.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+Clutter {
+    restart_updated {
+        updater.relaunch(updates.installed_path) {
+            Ok { exit(0) }
+            Err(reason) {
+                error(reason)
+                upgrade.set_text("Restart Clutter")
+            }
+        }
+    }
+}

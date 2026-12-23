@@ -1,0 +1,40 @@
+import std.file
+
+LinuxPackage {
+    deb: Text
+    appimage: Text
+}
+
+Downloads {
+    version: Text
+    mac: Text
+    win: [Text: Text] = [:]
+    linux: [Text: LinuxPackage]
+}
+
+installer(folder: Text, name: Text) -> Result<Text> {
+    path = join_path(folder, name)
+    info = file_info(path)?
+    if not info.is_file or info.size == 0 or is_symlink(path) {
+        return Err("Invalid installer: {name}")
+    }
+    Ok(name)
+}
+
+downloads(folder: Text, version: Text) -> Result<Downloads> {
+    linux: [Text: LinuxPackage] = [:]
+    for arch in ["x64" "aarch64"] {
+        key = if arch == "aarch64" {
+            "arm64"
+        } else {
+            "x64"
+        }
+        prefix = "clutter-{version}-linux-{arch}"
+        linux[key] = LinuxPackage {
+            deb: installer(folder, "{prefix}.deb")?
+            appimage: installer(folder, "{prefix}.AppImage")?
+        }
+    }
+    mac = installer(folder, "clutter-{version}-mac-aarch64.dmg")?
+    Ok(Downloads { version: version mac: mac linux: linux })
+}

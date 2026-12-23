@@ -1,0 +1,39 @@
+import std.system
+import std.file
+
+scan_command -> Result {
+    if args.is_empty {
+        for volume in disks? {
+            if volume.total > 0 {
+                print("{volume.mount} {volume.available} of {volume.total} bytes available")
+            }
+        }
+        return Ok
+    }
+    disk = args[0] == "--disk"
+    if disk and args.count != 2 or not disk and args.count != 1 {
+        eprint("usage: clutter [--disk] path")
+        exit(1)
+    }
+    root = resolve_path(args.last!)?
+    plan = scan_plan(root, disk)?
+    progress = Progress {}
+    result = scan(root, plan, progress)?
+    for id in result.items[0].children {
+        print("{result.items[id].bytes} {result.items[id].name}")
+    }
+    print("{result.items[0].files} files, {result.items[0].bytes} bytes, {progress.failures.load} errors")
+    Ok
+}
+
+main {
+    if env("CLUTTER_HEADLESS") == Some("1") {
+        scan_command?
+        return
+    }
+    if not args.is_empty {
+        set_env("CLUTTER_OPEN_FOLDER", args.last!)?
+    }
+    set_env("CLUTTER_DESKTOP", "1")?
+    ui.run<Clutter>("Clutter", 1200, 800, 0)?
+}

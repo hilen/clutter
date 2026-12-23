@@ -1,0 +1,112 @@
+import std.system
+import std.thread
+import std.file
+
+test folder_totals_and_link_loop {
+    root = temp_path(true)?
+    make_folder("{root}/sub")?
+    write_file("{root}/sub/one", "one")?
+    make_symlink("..", "{root}/sub/up")?
+    make_symlink("missing", "{root}/broken")?
+    progress = Progress {}
+    result = scan(root, Plan {}, progress)?
+    expected = entry_info("{root}/sub/one")?.allocated + entry_info("{root}/sub/up")?.allocated + entry_info("{root}/broken")?.allocated
+    expect(result.items[0].files == 3)
+    expect(result.items[0].bytes == expected)
+    expect(result.items.count == 5)
+    expect(progress.files.load == 3 and progress.bytes.load == expected and progress.failures.load == 0)
+    remove_tree(root)?
+}
+
+test skip_and_hidden_space {
+    root = temp_path(true)?
+    make_folder("{root}/skip")?
+    write_file("{root}/skip/file", "ignored")?
+    plan = Plan { used: 123 }
+    plan.skip.insert("{root}/skip")
+    result = scan(root, plan, Progress {})?
+    expect(result.items.count == 2 and result.items[1].kind == Kind.Hidden)
+    expect(result.items[0].bytes == 123 and result.items[0].files == 0)
+    remove_tree(root)?
+}
+
+test stopped_scan_has_no_hidden_space {
+    progress = Progress {}
+    progress.stop.store(true)
+    result = scan(".", Plan { used: 123 }, progress)?
+    expect(result.stopped and result.items.count == 1 and result.items[0].bytes == 0)
+}
+
+test disk_filter_checks_whole_components {
+    expect(shown("/runway", "ext4"))
+    expect(not shown("/run/user", "ext4"))
+    expect(not shown("/data", "tmpfs"))
+}
+
+test ties_are_sorted_by_name {
+    tree = Scan {}
+    tree.items.append(Item { name: "/" kind: Folder })
+    for name in ["z" "b" "a"] {
+        tree.add(0, Item { name: name.clone() kind: File bytes: 1 files: 1 });
+    }
+    tree.add(0, Item { name: "large" kind: File bytes: 8 files: 1 })
+    tree.finish(0)
+    for i = 0..4 {
+        expect(tree.items[0].children[i] == 4 - i)
+    }
+}
+
+test stop_during_directory_read {
+    root = temp_path(true)?
+    for i = 0..4000 {
+        write_file("{root}/{i}", "")?
+    }
+    progress = Progress {}
+    job = Thread.spawn(root.clone(), scan(a, Plan { used: 123 }, progress.clone()))
+    while progress.files.load == 0 and not job.finished {
+        continue
+    }
+    progress.stop.store(true)
+    result = job.join?
+    expect(result.items[0].files > 0)
+    if not result.stopped {
+        expect(result.items[0].files == 4000)
+    }
+    expect(result.items[0].files == progress.files.load)
+    if result.stopped {
+        expect(result.items[0].bytes == 0)
+    }
+    remove_tree(root)?
+}
+
+test parallel_folders_share_accounting {
+    root = temp_path(true)?
+    for i = 0..12 {
+        make_folder("{root}/d{i}/nested")?
+        write_file("{root}/d{i}/nested/data", "abc")?
+        for n = 0..300 {
+            write_file("{root}/d{i}/{n}", "")?
+        }
+    }
+    linked = capture("ln", ["{root}/d0/nested/data" "{root}/d1/other"])?
+    expect(linked.code == 0)
+    progress = Progress {}
+    result = scan(root, Plan {}, progress)?
+    total = 0
+    count = 0
+    while true {
+        progress.completed.try_receive {
+            Some(bytes) {
+                total += bytes
+                count++
+            }
+            None { break }
+        }
+    }
+    expect(count == 12)
+    expect(total == result.items[0].bytes and total == progress.bytes.load)
+    expect(result.items[0].files == 3613 and progress.files.load == 3613)
+    expect(progress.failures.load == 0)
+    expect(total == 12 * entry_info("{root}/d0/nested/data")?.allocated)
+    remove_tree(root)?
+}

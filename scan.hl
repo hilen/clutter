@@ -1,0 +1,182 @@
+import std.system
+import std.math
+import std.file
+import std.thread
+
+Kind {
+    File
+    Folder
+    Hidden
+}
+
+Item {
+    name: Text
+    kind: Kind
+    parent: I64 = -1
+    identity: U128 = 0
+    modified_ns: I64 = 0
+    collected: Bool = false
+    bytes: I64 = 0
+    files: I64 = 0
+    children: [I64] = []
+}
+
+Order {
+    id: I64
+    bytes: I64
+    name: Text
+}
+
+Pending {
+    branch: I64 = 0
+    id: I64
+    path: Text
+}
+
+Progress {
+    completed: Channel<I64> = Channel.new
+    checking: Atomic<Bool> = Atomic.new(true)
+    stop: Atomic<Bool> = Atomic.new(false)
+    files: Atomic<I64> = Atomic.new(0)
+    bytes: Atomic<I64> = Atomic.new(0)
+    failures: Atomic<I64> = Atomic.new(0)
+}
+
+Progress {
+    failed(reason: Text) {
+        if failures.add(1) < 20 {
+            eprint(reason)
+        }
+    }
+}
+
+Plan {
+    devices: Set<U64> = Set<U64>()
+    skip: Set<Text> = Set<Text>()
+    used: I64 = 0
+}
+
+Scan {
+    items: [Item] = []
+    stopped: Bool = false
+}
+
+Scan {
+    finish(id: I64) {
+        order: [Order] = []
+        for child in items[id].children {
+            if items[child].collected {
+                continue
+            }
+            order.append(Order { id: child bytes: items[child].bytes name: items[child].name.clone() })
+        }
+        sorted = order.sorted_by(a.bytes > b.bytes or a.bytes == b.bytes and a.name < b.name)
+        bytes = 0
+        files = 0
+        children: [I64] = []
+        for entry in sorted {
+            children.append(entry.id)
+            bytes += entry.bytes
+            files += items[entry.id].files
+        }
+        items[id].children = children
+        items[id].bytes = bytes
+        items[id].files = files
+    }
+
+    add(parent: I64, item: Item) {
+        id = items.count
+        item.parent = parent
+        items.append(item)
+        items[parent].children.append(id)
+        id
+    }
+}
+
+scan(root: Text, plan: Plan, progress: Progress) -> Result<Scan> {
+    top = entry_info(root)?
+    if not top.is_folder {
+        return Err("{root} is not a folder")
+    }
+    plan.devices.insert(top.device)
+    seen = Set<U128>()
+    folders = Set<U128>()
+    folders.insert((U128(top.device) shl 64) + U128(top.inode))
+    result = Scan {}
+    result.items.append(Item { name: root.clone() kind: Folder identity: (U128(top.device) shl 64) + U128(top.inode) })
+    count = min(I64(8), max(I64(1), system_info?.logical_cores))
+    queue = Queue { progress: progress.clone() space: semaphore(count * 2)? }
+    workers: [Thread<I64>] = []
+    for i = 0..count {
+        workers.append(Thread.spawn(queue.clone(), read_folders))
+    }
+    queue.requests.send(Pending { id: 0 path: root.clone() })
+    waiting = 1
+    branches: [I64: Branch] = [:]
+    while waiting > 0 {
+        page = queue.pages.receive.join!
+        parent = page.folder.id
+        branch = page.folder.branch
+        for entry in page.entries {
+            if progress.stop.load {
+                break
+            }
+            info = entry.info
+            key = (U128(info.device) shl 64) + U128(info.inode)
+            if info.is_folder {
+                path = join_path(page.folder.path, entry.name)
+                if not plan.devices.contains(info.device) or plan.skip.contains(path) or not folders.insert(key) {
+                    continue
+                }
+                id = result.add(parent, Item { name: entry.name.clone() kind: Folder identity: key modified_ns: info.modified_ns })
+                group = branch
+                if parent == 0 {
+                    group = id
+                    branches[group] = Branch {}
+                }
+                branches[group].remaining++
+                waiting++
+                queue.requests.send(Pending { id: id path: path branch: group });
+            } else {
+                bytes = info.allocated
+                if info.links > 1 and not seen.insert(key) {
+                    bytes = 0
+                }
+                progress.files.add(1)
+                progress.bytes.add(bytes)
+                if parent != 0 {
+                    branches[branch].bytes += bytes
+                }
+                result.add(parent, Item { name: entry.name.clone() kind: File files: 1 bytes: bytes identity: key modified_ns: info.modified_ns });
+            }
+        }
+        if page.done {
+            waiting = waiting - 1
+            if parent != 0 {
+                branches[branch].remaining = branches[branch].remaining - 1
+                if branches[branch].remaining == 0 {
+                    progress.completed.send(branches[branch].bytes)
+                    branches.remove(branch)
+                }
+            }
+        }
+    }
+    queue.requests.close()
+    for worker in workers {
+        worker.join;
+    }
+    result.stopped = progress.stop.load
+    id = result.items.count
+    while id > 0 {
+        id = id - 1
+        if result.items[id].kind == Kind.Folder {
+            result.finish(id)
+        }
+    }
+    if not result.stopped and plan.used > result.items[0].bytes {
+        hidden = plan.used - result.items[0].bytes
+        result.add(0, Item { name: "Hidden space" kind: Hidden bytes: hidden })
+        result.finish(0)
+    }
+    Ok(result)
+}
